@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -7,16 +8,21 @@ from typing import Optional
 
 import pandas as pd
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from langchain_core.runnables import Runnable
+from pydantic import ValidationError
 
 from app.core.database import Database
-from app.core.models import EventBatch
+from app.core.models import AskRequest, EventBatch
+from app.core.ratelimit import RateLimiter
 from app.ml.pipeline import AnalyticsPipeline
+from app.rag.analyst import DEFAULT_MODEL, ClickstreamRAGAnalyst
 
 load_dotenv()
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+MAX_INGEST_BYTES = 1_000_000
 logger = logging.getLogger("clickstream")
 
 
@@ -27,6 +33,10 @@ class Settings:
     allowed_origins: tuple[str, ...]
     seed_on_startup: bool
     seed_sessions: int = 500
+    gemini_api_key: Optional[str] = None
+    gemini_model: str = DEFAULT_MODEL
+    ask_limit_per_minute: int = 20
+    heavy_limit_per_minute: int = 6
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -36,22 +46,49 @@ class Settings:
             model_dir=Path(os.getenv("MODEL_DIR") or BACKEND_DIR / "models"),
             allowed_origins=tuple(o.strip() for o in origins.split(",") if o.strip()),
             seed_on_startup=os.getenv("SEED_ON_STARTUP", "false").lower() == "true",
+            gemini_api_key=(os.getenv("GEMINI_API_KEY") or "").strip() or None,
+            gemini_model=os.getenv("GEMINI_MODEL") or DEFAULT_MODEL,
         )
 
 
-def create_app(settings: Optional[Settings] = None) -> FastAPI:
+def limit_requests(limiter: RateLimiter):
+    def check(request: Request) -> None:
+        client = request.client.host if request.client else "unknown"
+        if not limiter.allow(client):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests. Wait a moment and try again.",
+                headers={"Retry-After": str(int(limiter.window_seconds))},
+            )
+
+    return Depends(check)
+
+
+def create_app(settings: Optional[Settings] = None, llm: Optional[Runnable] = None) -> FastAPI:
     settings = settings or Settings.from_env()
     database = Database(settings.database_path)
     pipeline = AnalyticsPipeline(database, settings.model_dir)
+    analyst = ClickstreamRAGAnalyst(
+        api_key=settings.gemini_api_key, model_name=settings.gemini_model, llm=llm
+    )
+    ask_limit = limit_requests(RateLimiter(settings.ask_limit_per_minute))
+    heavy_limit = limit_requests(RateLimiter(settings.heavy_limit_per_minute))
+
+    def refresh_index() -> int:
+        snapshot = pipeline.snapshot()
+        if not snapshot["overview"]["has_data"]:
+            return 0
+        return analyst.rebuild(snapshot)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         if settings.seed_on_startup and not pipeline.has_sessions():
             logger.info("seeding %d simulated sessions", settings.seed_sessions)
             pipeline.simulate(settings.seed_sessions)
+        refresh_index()
         yield
 
-    app = FastAPI(title="Clickstream Attention Intelligence API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Clickstream Attention Intelligence API", version="0.2.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.allowed_origins),
@@ -64,20 +101,35 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {"status": "ok"}
 
     @app.post("/api/ingest")
-    def ingest(batch: EventBatch) -> dict:
+    async def ingest(request: Request) -> dict:
+        body = await request.body()
+        if len(body) > MAX_INGEST_BYTES:
+            raise HTTPException(status_code=413, detail="Batch is too large")
+        try:
+            batch = EventBatch.model_validate_json(body)
+        except ValidationError as error:
+            raise HTTPException(status_code=422, detail=json.loads(error.json(include_url=False))) from error
         frame = pd.DataFrame([event.model_dump() for event in batch.events])
-        accepted = database.insert_events(frame, source="live")
-        return {"accepted": accepted}
+        return {"accepted": database.insert_events(frame, source="live")}
 
-    @app.post("/api/simulate")
+    @app.post("/api/simulate", dependencies=[heavy_limit])
     def simulate(
         n_sessions: int = Query(500, ge=100, le=1000),
         seed: Optional[int] = Query(None),
     ) -> dict:
         try:
-            return pipeline.simulate(n_sessions, seed)
+            summary = pipeline.simulate(n_sessions, seed)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        return {**summary, "index_documents": refresh_index()}
+
+    @app.post("/api/retrain", dependencies=[heavy_limit])
+    def retrain() -> dict:
+        try:
+            summary = pipeline.run()
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return {**summary, "index_documents": refresh_index()}
 
     @app.get("/api/overview")
     def overview() -> dict:
@@ -90,6 +142,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/model-metrics")
     def model_metrics() -> dict:
         return pipeline.model_metrics()
+
+    @app.post("/api/ask", dependencies=[ask_limit])
+    def ask(payload: AskRequest) -> dict:
+        return analyst.ask(payload.question)
 
     return app
 

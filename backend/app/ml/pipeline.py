@@ -35,6 +35,8 @@ class AnalyticsPipeline:
     def run(self) -> dict:
         with self._lock:
             events = self.database.load_events()
+            if events.empty:
+                raise ValueError("no events to train on; ingest events or run a simulation first")
             sessions = self.feature_engineer.transform(events)
 
             segmenter = UserSegmenter().fit(sessions)
@@ -54,6 +56,14 @@ class AnalyticsPipeline:
             "roc_auc": predictor.metrics_["roc_auc"],
             "silhouette_score": segmenter.metrics_["silhouette_score"],
         }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "overview": self.overview(),
+                "segments": self.segments(),
+                "model_metrics": self.model_metrics(),
+            }
 
     def has_sessions(self) -> bool:
         with self._lock:

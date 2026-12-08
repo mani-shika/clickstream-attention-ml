@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -290,3 +292,46 @@ class TestApi:
 
     def test_simulate_validates_session_count(self, client):
         assert client.post("/api/simulate", params={"n_sessions": 5}).status_code == 422
+
+    def test_ingest_accepts_text_plain_bodies_from_the_browser_sdk(self, client):
+        payload = {"events": [{"session_id": "live-2", "event_type": "scroll_depth", "timestamp_ms": 5, "value": 40}]}
+        response = client.post(
+            "/api/ingest",
+            content=json.dumps(payload),
+            headers={"Content-Type": "text/plain;charset=UTF-8"},
+        )
+        assert response.status_code == 200
+        assert response.json() == {"accepted": 1}
+
+    def test_ingest_rejects_malformed_and_oversized_bodies(self, client):
+        assert client.post("/api/ingest", content="not json").status_code == 422
+        assert client.post("/api/ingest", content=b" " * 1_000_001).status_code == 413
+
+    def test_retrain_without_events_is_rejected(self, client):
+        response = client.post("/api/retrain")
+        assert response.status_code == 422
+        assert "no events" in response.json()["detail"]
+
+    def test_retrain_with_too_few_sessions_is_rejected(self, client):
+        events = [event_row(f"s{i}", "click", 1000, "hero", tag="button") for i in range(3)]
+        cleaned = [{key: value for key, value in event.items() if value is not None} for event in events]
+        client.post("/api/ingest", content=json.dumps({"events": cleaned}))
+        assert client.post("/api/retrain").status_code == 422
+
+    def test_ingested_events_flow_through_retrain_into_every_read_endpoint(self, client):
+        generated = ClickstreamSimulator(seed=9, reference_time_ms=REFERENCE_TIME_MS).generate(150)
+        records = generated.astype(object).where(generated.notna(), None).to_dict("records")
+        for start in range(0, len(records), 1000):
+            chunk = records[start : start + 1000]
+            response = client.post("/api/ingest", content=json.dumps({"events": chunk}))
+            assert response.status_code == 200
+
+        retrained = client.post("/api/retrain")
+        assert retrained.status_code == 200
+        assert retrained.json()["total_sessions"] == 150
+        assert retrained.json()["index_documents"] > 0
+
+        overview = client.get("/api/overview").json()
+        assert overview["kpis"]["total_sessions"] == 150
+        assert overview["data_sources"] == {"live": len(records)}
+        assert client.get("/api/model-metrics").json()["trained"] is True

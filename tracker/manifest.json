@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Clickstream Attention Tracker",
+  "version": "0.2.0",
+  "description": "Sends privacy-safe interaction events from pages you choose to your Clickstream Attention API.",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://*.onrender.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["clickstream-sdk.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
