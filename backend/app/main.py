@@ -8,7 +8,7 @@ from typing import Optional
 
 import pandas as pd
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request ,Response
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.runnables import Runnable
 from pydantic import ValidationError
@@ -23,6 +23,7 @@ load_dotenv()
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 MAX_INGEST_BYTES = 1_000_000
+INGEST_PATH = "/api/ingest"
 logger = logging.getLogger("clickstream")
 
 
@@ -95,12 +96,29 @@ def create_app(settings: Optional[Settings] = None, llm: Optional[Runnable] = No
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["*"],
     )
+    @app.middleware("http")
+    async def open_ingest_to_any_origin(request: Request, call_next):
+        if request.url.path != INGEST_PATH:
+            return await call_next(request)
+        if request.method == "OPTIONS":
+            return Response(
+                status_code=204,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "content-type",
+                    "Access-Control-Max-Age": "86400",
+                },
+            )
+        response = await call_next(request)
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        return response
 
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok"}
 
-    @app.post("/api/ingest")
+   @app.post(INGEST_PATH)
     async def ingest(request: Request) -> dict:
         body = await request.body()
         if len(body) > MAX_INGEST_BYTES:
