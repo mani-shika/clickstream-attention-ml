@@ -118,8 +118,8 @@ def create_app(settings: Optional[Settings] = None, llm: Optional[Runnable] = No
     def health() -> dict:
         return {"status": "ok"}
 
-   @app.post(INGEST_PATH)
-   async def ingest(request: Request) -> dict:
+    @app.post(INGEST_PATH)
+    async def ingest(request: Request) -> dict:
         body = await request.body()
         if len(body) > MAX_INGEST_BYTES:
             raise HTTPException(status_code=413, detail="Batch is too large")
