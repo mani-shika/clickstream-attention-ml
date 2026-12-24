@@ -6,7 +6,7 @@
   }
 
   var DEFAULTS = {
-    endpoint: "http://localhost:8000/api/ingest",
+    endpoint: "https://clickstream-attention-api.onrender.com/api/ingest",
     flushMs: 10000,
     respectDnt: true,
     sections: "hero,features,pricing,testimonials,faq,checkout",
